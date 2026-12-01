@@ -39,6 +39,15 @@ fn run() -> phasecompass::Result<()> {
             let records = reader.read_all()?;
             println!("version={version:?} records={}", records.len());
             for record in records { println!("offset={} event={:?}", record.offset, record.event); }
+            let replayed = phasecompass::trace::replay(&path)?;
+            // Publication order is capture order; print the reconstructed
+            // expanded identity so replay can be compared against the live run.
+            println!("replay published={}", replayed.samples.len());
+            for (index, sample) in replayed.samples.iter().enumerate() {
+                println!("publish_order={index} source={} sequence={} epoch={}",
+                    sample.key.source, sample.key.sequence, sample.key.epoch);
+            }
+            println!("replay late_raw_sequences={:?}", replayed.late_raw_sequences);
         }
         "migrate-v1" => {
             let input = PathBuf::from(args.next().unwrap_or_else(|| { usage(); std::process::exit(2) }));

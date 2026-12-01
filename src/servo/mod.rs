@@ -218,7 +218,7 @@ mod tests {
 
     fn sample(sequence: u16, offset: i64, delay: i64, time: i64) -> TimestampSample {
         TimestampSample {
-            key: ExchangeKey { source: SourceId::from_u64(1), domain: 1, sequence, epoch: 1 },
+            key: ExchangeKey { source: SourceId::from_u64(1), domain: 1, sequence: sequence as i64, epoch: 1 },
             timestamp_domain: ClockDomain::Simulated,
             t1_master_send: 0, t2_local_receive: 0, t3_local_send: 0, t4_master_receive: 0,
             sync_correction_ns: 0, delay_correction_ns: 0,

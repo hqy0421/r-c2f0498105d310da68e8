@@ -211,6 +211,9 @@ impl Elector {
     pub fn epoch(&self) -> u64 { self.epoch }
     pub fn candidates(&self) -> impl Iterator<Item = &Candidate> { self.candidates.values() }
     pub fn decisions(&self) -> &[ElectionDecision] { &self.decisions }
+    pub fn restart_generation(&self, source: SourceId) -> u32 {
+        self.candidates.get(&source).map_or(0, |candidate| candidate.restart_generation)
+    }
 
     pub fn require_active(&self) -> Result<(SourceId, u64)> {
         self.active.map(|source| (source, self.epoch)).ok_or(Error::NoSource)

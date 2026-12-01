@@ -26,6 +26,22 @@ cargo run --bin phasecompass-lab -- replay /tmp/failover.pccap
 
 `delay-step` injects a single path-delay spike and keeps the raw sample while the servo rejects it. `source-failover` lets the primary expire, advances the election epoch and reacquires using a backup with a different phase and rate. `sequence-wrap` covers overlapping 16-bit sequence values without using the sequence alone as identity.
 
+### Sequence rollover
+
+The wire sequence is only 16 bits and is not a global identity. The correlator expands it into a per-source, per-election-epoch extended sequence (an `i64` in `ExchangeKey`) before using it as part of an exchange key, so `65535` and `0` can be in flight at the same time as distinct exchanges. The rules are:
+
+- Each source and election epoch has its own expansion state (a high-water mark). A forward delta advances the cycle; a backward delta within the unwrap window (`CorrelatorConfig::unwrap_window`, default `0x4000`) is reordering inside the current cycle; a backward delta beyond the window is an older cycle and is reported as `SampleDisposition::Late` rather than being folded into a current exchange.
+- Duplicate detection is scoped to the expanded key, so a re-sent frame only collides with its own exchange. A frame from an older cycle cannot deduplicate against a coincidentally equal raw value in the current cycle.
+- Switching source or restarting the source (new epoch) clears expansion state, but orphan evidence recorded for incomplete exchanges is retained.
+- `replay` reconstructs the expanded sequence and publication order from the capture; late frames are preserved as trace markers so they remain evidence without becoming samples.
+
+```bash
+cargo run --bin phasecompass-lab -- sequence-wrap --trace /tmp/wrap.pccap
+cargo run --bin phasecompass-lab -- replay /tmp/wrap.pccap
+```
+
+The replay prints `publish_order` lines with the expanded sequence and `replay late_raw_sequences` for old-cycle frames.
+
 ## v1 stock capture and migration
 
 The v1 format stores fixed-source timestamp samples. It intentionally has no election, decision or clock-evidence records. Generate a native v1 stock file and migrate it without changing the four raw timestamps:

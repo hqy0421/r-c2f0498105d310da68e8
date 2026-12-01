@@ -8,6 +8,10 @@ use crate::types::{ClockDomain, ExchangeKey, SourceId, Timestamp};
 use crate::wire::{ClockQuality, Header, Message};
 use std::path::Path;
 
+/// Trace marker code for a frame whose 16-bit sequence belongs to an older
+/// cycle and arrived outside the unwrap window.
+pub const MARKER_LATE: u16 = 0x4c41; // "LA"
+
 #[derive(Clone, Copy, Debug)]
 pub struct SimulatedSource {
     pub id: SourceId,
@@ -96,8 +100,15 @@ impl Laboratory {
     }
 
     pub fn announce(&mut self, source: SimulatedSource, sequence: u16, now_ns: i64, report: &mut ScenarioReport) -> Result<()> {
+        let before = self.elector.restart_generation(source.id);
         if let Some(decision) = self.elector.observe_announce(source.dataset(), sequence, 250_000_000, now_ns) {
             self.apply_election(decision, report)?;
+        }
+        // A source that restarts its announce counter is a fresh sequence
+        // cycle even if it keeps the active election epoch.
+        if self.elector.restart_generation(source.id) > before {
+            self.correlator.restart_source(source.id, now_ns);
+            report.notes.push(format!("source {source_id} restart detected; sequence expansion cleared", source_id = source.id));
         }
         Ok(())
     }
@@ -187,9 +198,59 @@ pub fn run_scenario(name: &str, trace_path: Option<&Path>) -> Result<ScenarioRep
             report.notes.push("old-source exchanges are orphaned at the election epoch boundary".into());
         }
         "sequence-wrap" => {
-            for (index, sequence) in [65534u16, 65535, 0, 1, 2, 3, 4].into_iter().enumerate() {
-                lab.exchange(primary, sequence, 1_000_000_000 * (index as i64 + 1), &mut report)?;
+            // The 16-bit sequence wraps between 65535 and 0 while both are in
+            // flight. Each frame carries the same raw wire sequence; identity
+            // comes from the correlator's expanded sequence plus source/epoch.
+            let source = primary;
+            #[allow(clippy::type_complexity)]
+            let frames: [(Message, Timestamp); 12] = {
+                let h = |sequence: u16| Header { domain: lab.domain_number, sequence, source: source.id, flags: Header::TWO_STEP, correction_nanos: 0 };
+                let t = |value: i64| Timestamp::new(lab.domain, source.master_time(value));
+                [
+                    // Old cycle 65535 starts but is left incomplete for a while.
+                    (Message::Sync { header: h(65535), origin: None }, t(1_100_000_000)),
+                    (Message::Sync { header: h(0), origin: None }, t(1_100_001_000)),
+                    // New cycle 0's exchange completes while 65535 is still open.
+                    (Message::FollowUp { header: h(0), precise_origin: t(1_000_000_000) }, t(1_000_001_000)),
+                    (Message::DelayReq { header: h(0), sent_at: t(1_100_000_000) }, t(1_100_000_000)),
+                    (Message::DelayResp { header: h(0), request_received_at: t(1_200_000_000), requester: SourceId::from_u64(0xfeed) }, t(1_200_000_000)),
+                    // 65535 finishes afterwards; it keeps its own identity.
+                    (Message::FollowUp { header: h(65535), precise_origin: t(1_000_000_000) }, t(1_000_001_000)),
+                    (Message::DelayReq { header: h(65535), sent_at: t(1_100_000_000) }, t(1_100_000_000)),
+                    (Message::DelayResp { header: h(65535), request_received_at: t(1_200_000_000), requester: SourceId::from_u64(0xfeed) }, t(1_200_000_000)),
+                    // Both cycles are still visible; now a raw frame from a much
+                    // older cycle arrives late and must not join either exchange.
+                    (Message::Sync { header: h(40000), origin: None }, t(1_100_000_000)),
+                    (Message::FollowUp { header: h(40000), precise_origin: t(1_000_000_000) }, t(1_000_001_000)),
+                    (Message::DelayReq { header: h(40000), sent_at: t(1_100_000_000) }, t(1_100_000_000)),
+                    (Message::DelayResp { header: h(40000), request_received_at: t(1_200_000_000), requester: SourceId::from_u64(0xfeed) }, t(1_200_000_000)),
+                ]
+            };
+            for (index, (message, local_timestamp)) in frames.into_iter().enumerate() {
+                let now_ns = 1_000_000_000 + index as i64 * 1_000_000;
+                let result = lab.correlator.ingest(&message, local_timestamp, now_ns)?;
+                match result.sample {
+                    Some(sample) => {
+                        report.samples.push(sample);
+                        lab.append(TraceEvent::Sample(sample), &mut report)?;
+                        let decision = lab.servo.ingest(sample);
+                        report.servo_decisions.push(decision);
+                        lab.append(TraceEvent::Servo { decision }, &mut report)?;
+                        if let Some(estimate) = decision.estimate {
+                            lab.clock.publish(estimate, Timestamp::new(lab.domain, now_ns))?;
+                            lab.append(TraceEvent::Estimate(estimate), &mut report)?;
+                        }
+                    }
+                    None => {
+                        if result.disposition == crate::types::SampleDisposition::Late {
+                            let detail = format!("raw_sequence={} disposition=late", message.header().sequence);
+                            lab.append(TraceEvent::Marker { code: MARKER_LATE, at_ns: now_ns, detail: detail.clone() }, &mut report)?;
+                            report.notes.push(detail);
+                        }
+                    }
+                }
             }
+            report.notes.push("wrapped 65535 and 0 exchanges are distinct and both published".into());
         }
         other => return Err(Error::InvalidData(format!("unknown scenario {other}"))),
     }
@@ -203,7 +264,7 @@ pub fn write_v1_sample(path: &Path) -> Result<usize> {
     for sequence in 1..=8u16 {
         let start = sequence as i64 * 1_000_000_000;
         let sample = TimestampSample::calculate(
-            ExchangeKey { source, domain: 7, sequence, epoch: 1 },
+            ExchangeKey { source, domain: 7, sequence: sequence as i64, epoch: 1 },
             Timestamp::new(ClockDomain::Simulated, start), Timestamp::new(ClockDomain::Simulated, start + 120_000),
             Timestamp::new(ClockDomain::Simulated, start + 220_000), Timestamp::new(ClockDomain::Simulated, start + 300_000),
             0, 0, start + 220_000,
@@ -231,5 +292,15 @@ mod tests {
         let report = run_scenario("source-failover", None).unwrap();
         assert!(report.elections.len() >= 2);
         assert_ne!(report.elections.first().unwrap().selected, report.elections.last().unwrap().selected);
+    }
+
+    #[test]
+    fn sequence_wrap_keeps_both_cycles_and_drops_old_cycle_frames() {
+        let report = run_scenario("sequence-wrap", None).unwrap();
+        let sequences: Vec<i64> = report.samples.iter().map(|sample| sample.key.sequence).collect();
+        assert_eq!(sequences, vec![65_536, 65_535], "0 after 65535 is the next cycle; 65535 is still its own exchange");
+        // The old-cycle frames never became samples; each is recorded as late
+        // evidence instead.
+        assert_eq!(report.notes.iter().filter(|note| note.contains("disposition=late")).count(), 4);
     }
 }

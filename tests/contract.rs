@@ -1,7 +1,8 @@
 use phasecompass::clock::{ClockConfig, DisciplinedClock};
 use phasecompass::correlate::TimestampSample;
+use phasecompass::lab::run_scenario;
 use phasecompass::servo::{AdjustmentKind, Estimate};
-use phasecompass::trace::{migrate_v1_to_v2, TraceEvent, TraceReader, TraceVersion, TraceWriter};
+use phasecompass::trace::{migrate_v1_to_v2, replay, TraceEvent, TraceReader, TraceVersion, TraceWriter};
 use phasecompass::{ClockDomain, ExchangeKey, LockState, SourceId, Timestamp};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,4 +45,20 @@ fn clock_evidence_is_bound_to_published_revision() {
     assert_eq!(evidence.estimate_revision, 17);
     assert_eq!(evidence.source, SourceId::from_u64(3));
     assert_eq!(evidence.election_epoch, 4);
+}
+
+#[test]
+fn sequence_wrap_capture_replays_identical_identity_and_order() {
+    let path = temp("wrap-replay");
+    let live = run_scenario("sequence-wrap", Some(&path)).unwrap();
+    let captured: Vec<(i64, u64)> = live.samples.iter().map(|sample| (sample.key.sequence, sample.key.epoch)).collect();
+    let replayed = replay(&path).unwrap();
+    let replayed_order: Vec<(i64, u64)> = replayed.samples.iter().map(|sample| (sample.key.sequence, sample.key.epoch)).collect();
+    assert_eq!(captured, replayed_order, "replay must rebuild the same expanded sequences and publish order");
+    assert_eq!(replayed.samples.len(), 2);
+    // 65535 and 0 (extended to 65536) coexist as distinct identities.
+    assert_eq!(replayed.samples[0].key.sequence, 65_536);
+    assert_eq!(replayed.samples[1].key.sequence, 65_535);
+    assert_eq!(replayed.late_raw_sequences, vec![40_000, 40_000, 40_000, 40_000]);
+    let _ = std::fs::remove_file(path);
 }

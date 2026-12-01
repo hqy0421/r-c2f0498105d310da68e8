@@ -173,6 +173,41 @@ pub fn repair_truncated(path: impl AsRef<Path>) -> Result<RecoveryReport> {
     Ok(report)
 }
 
+/// Result of replaying a capture through the publication pipeline.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplayReport {
+    /// Published samples in capture (publish) order, each carrying the expanded
+    /// sequence reconstructed from the capture rather than the raw wire value.
+    pub samples: Vec<TimestampSample>,
+    /// Raw 16-bit sequences of frames the capture marked as late, in order.
+    pub late_raw_sequences: Vec<u16>,
+}
+
+/// Replays a capture and reconstructs the identity and publication order of
+/// every published sample. Late markers recorded during the live run are
+/// surfaced so a replay can prove an old-cycle frame stayed out of the
+/// exchanges. Expanded sequences come from the capture, so replay yields the
+/// same identity as the live correlation without re-deriving it from arrival
+/// order.
+pub fn replay(path: impl AsRef<Path>) -> Result<ReplayReport> {
+    let records = TraceReader::open(path)?.read_all()?;
+    let mut samples = Vec::new();
+    let mut late_raw_sequences = Vec::new();
+    for record in records {
+        match record.event {
+            TraceEvent::Sample(sample) => samples.push(sample),
+            TraceEvent::Marker { detail, .. } if detail.contains("disposition=late") => {
+                let raw = detail.split_whitespace()
+                    .find_map(|field| field.strip_prefix("raw_sequence="))
+                    .and_then(|value| value.parse::<u16>().ok());
+                if let Some(raw) = raw { late_raw_sequences.push(raw); }
+            }
+            _ => {}
+        }
+    }
+    Ok(ReplayReport { samples, late_raw_sequences })
+}
+
 pub fn migrate_v1_to_v2(input: impl AsRef<Path>, output: impl AsRef<Path>, fixed_source: SourceId, epoch: u64) -> Result<usize> {
     let reader = TraceReader::open(input)?;
     if reader.version() != TraceVersion::V1 { return Err(Error::InvalidData("migration input is not v1".into())); }
@@ -202,8 +237,14 @@ fn encode_event(event: &TraceEvent, version: TraceVersion) -> Result<Vec<u8>> {
                 out.extend_from_slice(&sample.key.source.0);
                 out.extend_from_slice(&sample.key.epoch.to_be_bytes());
                 out.push(sample.key.domain);
+                // Extended (unwrapped) sequence, not the raw 16-bit wire value.
+                // Replay reconstructs the same expanded identity from this.
+                out.extend_from_slice(&sample.key.sequence.to_be_bytes());
+            } else {
+                // V1 has no extended sequence; store the low 16 bits as before.
+                let raw = sample.key.sequence as u16;
+                out.extend_from_slice(&raw.to_be_bytes());
             }
-            out.extend_from_slice(&sample.key.sequence.to_be_bytes());
             out.push(sample.timestamp_domain as u8);
             for value in [sample.t1_master_send, sample.t2_local_receive, sample.t3_local_send, sample.t4_master_receive,
                 sample.sync_correction_ns, sample.delay_correction_ns, sample.offset_ns, sample.mean_path_delay_ns, sample.completed_at_ns] {
@@ -261,10 +302,9 @@ fn decode_event(input: &[u8], version: TraceVersion) -> Result<TraceEvent> {
     let mut cursor = Cursor::new(&input[1..]);
     match kind {
         1 => {
-            let (source, epoch, domain) = if version == TraceVersion::V2 {
-                (SourceId(cursor.array::<8>()?), cursor.u64()?, cursor.u8()?)
-            } else { (SourceId::ZERO, 0, 0) };
-            let sequence = cursor.u16()?;
+            let (source, epoch, domain, sequence) = if version == TraceVersion::V2 {
+                (SourceId(cursor.array::<8>()?), cursor.u64()?, cursor.u8()?, cursor.i64()?)
+            } else { (SourceId::ZERO, 0, 0, cursor.u16()? as i64) };
             let timestamp_domain = ClockDomain::from_u8(cursor.u8()?).ok_or_else(|| Error::InvalidData("sample domain".into()))?;
             let values = [cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?, cursor.i64()?];
             Ok(TraceEvent::Sample(TimestampSample {
@@ -395,7 +435,37 @@ mod tests {
         let records = TraceReader::open(&output).unwrap().read_all().unwrap();
         let TraceEvent::Sample(migrated) = &records[0].event else { panic!() };
         assert_eq!(migrated.key.source, SourceId::from_u64(99));
+        assert_eq!(migrated.key.sequence, 9);
         assert_eq!(migrated.t1_master_send, 1);
         let _ = std::fs::remove_file(input); let _ = std::fs::remove_file(output);
+    }
+
+    #[test]
+    fn v2_preserves_expanded_sequence_beyond_the_wrap() {
+        let path = temp_path("wrap");
+        let wrapped = TimestampSample { key: ExchangeKey { sequence: 65_536, ..sample().key }, ..sample() };
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        writer.append(&TraceEvent::Sample(wrapped)).unwrap();
+        writer.flush_durable().unwrap();
+        let records = TraceReader::open(&path).unwrap().read_all().unwrap();
+        let TraceEvent::Sample(actual) = &records[0].event else { panic!() };
+        assert_eq!(actual.key.sequence, 65_536);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn replay_reconstructs_publish_order_and_late_evidence() {
+        let path = temp_path("replay");
+        let mut writer = TraceWriter::create(&path, TraceVersion::V2).unwrap();
+        let newer = TimestampSample { key: ExchangeKey { sequence: 65_536, ..sample().key }, ..sample() };
+        let older = sample();
+        writer.append(&TraceEvent::Sample(newer)).unwrap();
+        writer.append(&TraceEvent::Marker { code: 0x4c41, at_ns: 0, detail: "raw_sequence=40000 disposition=late".into() }).unwrap();
+        writer.append(&TraceEvent::Sample(older)).unwrap();
+        writer.flush_durable().unwrap();
+        let replayed = replay(&path).unwrap();
+        assert_eq!(replayed.samples.iter().map(|s| s.key.sequence).collect::<Vec<_>>(), vec![65_536, 9]);
+        assert_eq!(replayed.late_raw_sequences, vec![40_000]);
+        let _ = std::fs::remove_file(path);
     }
 }

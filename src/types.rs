@@ -70,7 +70,11 @@ impl Timestamp {
 pub struct ExchangeKey {
     pub source: SourceId,
     pub domain: u8,
-    pub sequence: u16,
+    /// Extended (unwrapped) sequence number. The on-wire sequence is only 16
+    /// bits, so it is not a global identity: the correlator expands it into a
+    /// monotonically ordered number per source and election epoch before using
+    /// it in an exchange key.
+    pub sequence: i64,
     pub epoch: u64,
 }
 
@@ -111,6 +115,9 @@ pub enum SampleDisposition {
     StaleEpoch,
     DomainMismatch,
     Duplicate,
+    /// A frame from an older sequence cycle that arrived outside the unwrap
+    /// window. It cannot participate in an exchange for the current cycle.
+    Late,
 }
 
 impl SampleDisposition {
@@ -122,6 +129,7 @@ impl SampleDisposition {
             Self::StaleEpoch => 3,
             Self::DomainMismatch => 4,
             Self::Duplicate => 5,
+            Self::Late => 6,
         }
     }
 
@@ -133,6 +141,7 @@ impl SampleDisposition {
             3 => Some(Self::StaleEpoch),
             4 => Some(Self::DomainMismatch),
             5 => Some(Self::Duplicate),
+            6 => Some(Self::Late),
             _ => None,
         }
     }
